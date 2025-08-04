@@ -1,10 +1,13 @@
+import pandas as pd
 import numpy as np
-import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d import Axes3D
-from scipy.interpolate import griddata
+import gurobipy as gp
+from gurobipy import GRB
 
+
+# from power-soc import get_charging_parameters
 
 def get_charging_parameters(soc, battery_type):
+    pass
     """
     根据电池类型和SOC获取充电参数（多数据集扩展版）
 
@@ -100,128 +103,220 @@ def get_charging_parameters(soc, battery_type):
                   10.69826142, 11.76968999, 12.96968999, 14.46968999, 16.7773823, 20.5273823, 25.5273823, 35.5273823]
         },
     }
-
     # 1. 检查电池类型有效性
     if battery_type not in battery_data:
         raise ValueError(f"无效电池类型 {battery_type}，可选型号: {list(battery_data.keys())}")
-
     # 2. 提取对应数据
     data = battery_data[battery_type]
-    c = np.array(data['c'])
-    a = np.array(data['a'])
-    b = np.array(data['b'])
-
-    # 3. 输入有效性检查
-    if np.min(c) < 0 or np.max(c) > 1:
-        raise ValueError("SOC值范围必须为0~1")
-    soc_clamped = np.clip(soc, 0.0, 1.0)
-
-    # 4. 线性插值计算
-    power = np.interp(soc_clamped, c, a)
-    time = np.interp(soc_clamped, c, b)
-
-    return round(power, 2), round(time, 4)
+    c = data['c']
+    a = data['a']
+    power_var = model.addVar(lb=0, name=f"power_{battery_type}")
+    if not isinstance(soc, gp.Var):
+        raise TypeError("soc 必须是 Gurobi 变量，不能是表达式或数值")
+    model.addGenConstrPWL(soc, power_var, c, a)
+    return power_var
 
 
-# 示例用法
-if __name__ == "__main__":
-    p = []
-    T = []
-    SOC = []
-    # 测试型号1
-    #p1, t1 = get_charging_parameters(0.63, battery_type=1)
-    #print(f"型号1 SOC 63%: {p1} kW, {t1} min")
-    #for t in range(1,11):
-    battery_type=1
+# 获取电车数据
+ev_data = pd.read_excel('ev_data.xlsx')
+print(ev_data)
+ev_data['TR_NO'] = list(range(len(ev_data)))
+ev_data.index = list(range(len(ev_data)))
+# print(ev_data['start_SOC'])
+# 新读取的文件数据应该包括车辆的初始SOC，入网时间，离网时间，车辆电池类别，电池容量
 
-    for i in range(1,101):
-        t=i-1
-        i=i/100
-        p1, t1 = get_charging_parameters(i, battery_type)
-        SOC.append(i)
-        p.append(p1)
-        T.append(t1)
-        # 创建三维绘图对象
-        '''fig = plt.figure()
-        ax = fig.add_subplot(111, projection='3d')
+# 缺少电价数据
 
-        # 绘制曲面图，使用颜色映射
-        surf = ax.plot_surface(T, SOC, p, cmap='viridis')
+# 设置模型中的一些参数
+p_l_g_t = []  # 直流模块与充电枪头之间连线之间的功率，为本模型中的核心决策变量
+p_ev_t = []  # 电动汽车的实际充电功率
+E_ev_t = []
+C = 1
+Delta_t = 1
 
-        # 添加颜色条
-        fig.colorbar(surf)
+DC_Mod = 15
+Charge_gun = 15
+Times = 100
 
-        # 添加坐标轴标签
-        ax.set_xlabel('X Axis')
-        ax.set_ylabel('Y Axis')
-        ax.set_zlabel('Z Axis')
+model = gp.Model("User_Cost_Opt")
 
-        plt.savefig(f'surface_plot_{i}.png', dpi=150, bbox_inches='tight')
-        # 显示图形
-        #plt.show()
-        plt.close()'''
-    '''# 创建三维画布
-    fig = plt.figure(figsize=(10, 6))
-    ax = fig.add_subplot(111, projection='3d')
+# 定义优化模型中的变量
+# 直流模块与充电枪头之间连线之间的功率，为本模型中的核心决策变量
+P_ch = model.addVars(
+    [(d, g, t)
+     for d in range(1, DC_Mod + 1)
+     for g in range(1, Charge_gun + 1)
+     for t in range(1, Times + 1)],
+    vtype=GRB.CONTINUOUS,
+    ub=60,
+    lb=0,
+    name="P_ch"
+)
+# 中间变量 P_ch_g[g,t] = sum_d P_ch[d,g,t]
+P_ch_g = model.addVars(
+    [(g, t) for g in range(1, Charge_gun+1)
+            for t in range(1, Times+1)],
+    ub=450,
+    lb=0,
+    name="P_ch_g"
+)
+Z = model.addVars(
+    [(d, g, t)
+     for d in range(1, DC_Mod + 1)
+     for g in range(1, Charge_gun + 1)
+     for t in range(1, Times + 1)
+    ],
+    vtype=GRB.BINARY,
+    name="Z"
+)
+# 约束中的二元变量
+phi = model.addVars(
+    range(1, Times + 1),
+    vtype=GRB.BINARY,
+    name="phi"
+)
+# 定义辅助变量
+aux_var = model.addVars([(d, g, t)
+                        for d in range(1, DC_Mod + 1)
+                        for g in range(1, Charge_gun + 1)
+                        for t in range(1, Times + 1)
+                        ],
+                        ub=4500,
+                        lb=0,
+                      vtype=GRB.CONTINUOUS, name="aux_PZ")
 
-    # 绘制三维曲线（按顺序连接点）
-    ax.plot(SOC, T, p, c='blue', linewidth=2, label='Trajectory')
+# 添加约束
+# 线性化乘积约束
+for d in range(1, DC_Mod + 1):
+    for g in range(1, Charge_gun + 1):
+        for t in range(1, Times + 1):
+            model.addConstr(
+                aux_var[d, g, t] == P_ch[d, g, t] * Z[d, g, t],
+                name="Line_arization"
+            )
 
-    # 添加标签和标题
-    ax.set_xlabel('SOC (%)')
-    ax.set_ylabel('Temperature (°C)')
-    ax.set_zlabel('Pressure (kPa)')
-    ax.set_title('3D Parameterized Curve')
-    plt.legend()
-    plt.show()'''
-
-    '''fig, axes = plt.subplots(1, 3, figsize=(18, 5))
-
-    # SOC vs T
-    axes[0].scatter(SOC, T, c=p, cmap='viridis', s=20)
-    axes[0].set_xlabel('SOC (%)')
-    axes[0].set_ylabel('Temperature (°C)')
-    axes[0].set_title('SOC vs Temperature')
-
-    # SOC vs p
-    axes[1].scatter(SOC, p, c=T, cmap='plasma', s=20)
-    axes[1].set_xlabel('SOC (%)')
-    axes[1].set_ylabel('Pressure (kPa)')
-    axes[1].set_title('SOC vs Pressure')
-
-    # T vs p
-    axes[2].scatter(T, p, c=SOC, cmap='coolwarm', s=20)
-    axes[2].set_xlabel('Temperature (°C)')
-    axes[2].set_ylabel('Pressure (kPa)')
-    axes[2].set_title('Temperature vs Pressure')
-
-    # 添加颜色条
-    fig.colorbar(axes[0].collections[0], ax=axes[0], label='Pressure')
-    fig.colorbar(axes[1].collections[0], ax=axes[1], label='Temperature')
-    fig.colorbar(axes[2].collections[0], ax=axes[2], label='SOC')
-
-    plt.tight_layout()
-    plt.show()'''
-
-    '''fig = plt.figure(figsize=(10, 6))
-    ax = fig.add_subplot(111, projection='3d')
-
-    # 绘制散点图（颜色编码 p 值）
-    scatter = ax.scatter(SOC, T, p, c=p, cmap='viridis', s=20)
-
-    # 添加颜色条
-    fig.colorbar(scatter, label='Pressure (kPa)')
-
-    # 标签和标题
-    ax.set_xlabel('SOC (%)')
-    ax.set_ylabel('Temperature (°C)')
-    ax.set_zlabel('Pressure (kPa)')
-    ax.set_title('3D Scatter Plot')
-    plt.show()'''
+# 主功率求和约束
+for g in range(1, Charge_gun+1):
+    for t in range(1, Times+1):
+        model.addConstr(
+            P_ch_g[g, t] == gp.quicksum(aux_var[d, g, t] for d in range(1, DC_Mod+1)),
+             name="intermediate_g{g}_t{t}"
+        )
+'''for g in range(1, Charge_gun+1):
+    for t in range(1, Times+1):
+        model.addConstr(
+            P_ch_g[g, t] == gp.quicksum(P_ch[d, g, t]*Z[d, g, t] for d in range(1, DC_Mod + 1)),
+        )'''
 
 
 
+# Z变量0-1矩阵约束1
+for d in range(1,DC_Mod + 1):
+    for t in range(1, Times + 1):
+        model.addConstr(
+            gp.quicksum(Z[d,g,t] for g in range(1,Charge_gun+1)) == 1,
+            name=f"Single_Assignment_d{d}_t{t}"
+        )
 
-print("10张图片已保存完毕！")
+# 约束2，需要结合获取的数据
+for tr in range(len(ev_data.index)):
+    volume = ev_data['vol'][tr]  # 总充电量
+    model.addConstr(
+        gp.quicksum(P_ch_g[tr+1, t] for t in range(1, Times + 1)) * Delta_t / 60 == volume
+    )
+
+
+'''
+# 约束3: 功率上下限与phi关联
+
+# 定义 SOC 变量（按车辆、充电枪和时间步）
+soc = {}
+for tr in range(len(ev_data.index)):
+    soc[tr] = {}
+    # 初始 SOC（时间步 t=0）
+    soc[tr][0] = model.addVar(lb=0, ub=1, name=f"soc_{tr}_t0")
+    model.addConstr(soc[tr][0] == ev_data['start_SOC'][tr])  # 初始值约束
+
+# 定义 P_max 字典（按车辆、充电枪和时间步）
+P_max = {}
+for tr in range(len(ev_data.index)):
+    P_max[tr] = {}
+    P_max[tr] = model.addVar(lb=0, name=f"P_max_{tr}")
+
+# ==================== 动态约束 ====================
+for tr in range(len(ev_data.index)):
+    type_ev = ev_data['type'][tr]
+    C_cap = ev_data['cap'][tr]
+    #g=tr
+    #print(tr,g)
+    for t in range(1, Times + 1):
+        # 当前 SOC 变量
+        soc_current = model.addVar(lb=0, ub=1, name=f"soc_{tr}_t{t}")
+
+        # 动态约束：soc_current = soc_prev + (P_ch_g * Δt) / C_cap
+        model.addConstr(
+            soc_current == soc[tr][t - 1] + (P_ch_g[tr+1, t] * Delta_t) / 60 / C_cap,
+            name=f"soc_dynamic_{tr}_t{t}"
+        )
+
+        # 更新 soc_prev 为当前时间步的 SOC
+        soc[tr][t] = soc_current
+
+        # 获取充电功率上限（调用函数，传入模型和 SOC 变量）
+        P_max_tr_g = get_charging_parameters(soc_current, type_ev)
+
+        # 添加功率约束
+        model.addConstr(
+            P_ch_g[tr+1, t] <= phi[t] * P_max_tr_g,
+            name=f"upper_bound_{tr}_t{t}"
+        )
+        model.addConstr(
+            P_ch_g[tr+1, t] >= phi[t] * 0,  # P_min 设为 0
+            name=f"lower_bound_{tr}_t{t}"
+        )
+
+# 约束4: phi递减约束 phi[t-1] >= phi[t]
+for t in range(2, Times+1):
+    model.addConstr(
+        phi[t-1] >= phi[t],
+        name=f"phi_monotonic_t{t}"
+    )'''
+
+# 约束：单个直流模块的功率约束
+'''for d in range(1,1+DC_Mod):
+    for g in range(1,1+Charge_gun):
+        for t in range(1, Times + 1):
+            model.addConstr(
+
+            )'''
+model.addConstrs(
+    (P_ch[d, g,t] <= 30
+     for d in range(1,1+DC_Mod)
+     for g in range(1,1+Charge_gun)
+     for t in range(1,1+Times)
+     ),
+    name="Dynamic_Upper"
+)
+# 2. 目标函数
+# =========================
+model.setObjective(
+    gp.quicksum(C * P_ch_g[g, t]/60 for g in range(1, Charge_gun + 1)
+                for t in range(1, Times + 1)),
+    GRB.MINIMIZE
+)
+
+model.optimize()
+if model.status == gp.GRB.Status.INFEASIBLE:
+    model.computeIIS()  # 计算冲突约束
+    model.write("model.ilp")  # 保存到文件
+
+    print("不可行约束已写入 model.ilp")
+model.write("model.lp")
+
+
+
+
+
+
 
 
